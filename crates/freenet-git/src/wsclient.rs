@@ -157,6 +157,13 @@ fn dispatch_put_response(response: HostResponse, expected_key: &ContractKey) -> 
                 PutDispatch::Continue
             }
         }
+        // A node in local mode answers a PUT to a contract it already holds
+        // as an update. Every re-PUT by `rescue` is one.
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. })
+            if key.id() == expected_key.id() =>
+        {
+            PutDispatch::Success(key)
+        }
         HostResponse::Ok => {
             // Pre-existing arm: the host may emit a bare Ok rather
             // than a typed response in some edge paths. We treat it
@@ -1375,6 +1382,25 @@ mod tests {
         assert!(matches!(
             dispatch_put_response(response, &key),
             PutDispatch::Success(_),
+        ));
+    }
+
+    #[test]
+    fn dispatch_put_response_accepts_an_update_response_only_for_our_key() {
+        // How a local-mode node answers a re-PUT.
+        let response = |key| {
+            HostResponse::ContractResponse(ContractResponse::UpdateResponse {
+                key,
+                summary: freenet_stdlib::prelude::StateSummary::from(Vec::new()),
+            })
+        };
+        assert!(matches!(
+            dispatch_put_response(response(test_key(3)), &test_key(3)),
+            PutDispatch::Success(_),
+        ));
+        assert!(matches!(
+            dispatch_put_response(response(test_key(4)), &test_key(3)),
+            PutDispatch::Continue,
         ));
     }
 
