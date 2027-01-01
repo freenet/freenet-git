@@ -41,6 +41,7 @@
 //! See [`docs/0001-large-repos.md`](../../../../docs/0001-large-repos.md)
 //! for the full design.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -213,7 +214,7 @@ where
                 let mut conn = conn.lock().await;
                 wsclient::put_pack(&mut conn, &pack_wasm, chunk, timeout_per_op)
                     .await
-                    .with_context(|| format!("PUT chunk {i}"))?;
+                    .with_context(|| format!("PUT chunk {}/{n}", i + 1))?;
                 anyhow::Ok(())
             }
         })
@@ -254,11 +255,12 @@ where
                         },
                     )
                     .await
-                    .with_context(|| format!("re-GET chunk {i} for verification"))?;
+                    .with_context(|| format!("re-GET chunk {}/{n} for verification", i + 1))?;
                     let got_hash = *blake3::hash(&got).as_bytes();
                     if got_hash != expected_hash {
                         bail!(
-                            "chunk {i} verification failed: got {} expected {}",
+                            "chunk {}/{n} verification failed: got {} expected {}",
+                            i + 1,
                             hex_lower(&got_hash),
                             hex_lower(&expected_hash),
                         );
@@ -513,7 +515,8 @@ fn assemble_chunks(received: Vec<Option<Vec<u8>>>, expected_total_size: u64) -> 
 /// A chunk that fails does not stop the others or the manifest: every
 /// piece kept alive is one less to recover later. The call still
 /// returns an error naming the failed chunks, because the bundle cannot
-/// be cloned without them.
+/// be cloned without them. It stops early only if the node itself can
+/// no longer be reached.
 ///
 /// Chunks run in parallel across `parallelism` connections. Each chunk
 /// task holds one connection for its GET-then-PUT pair, so the host's
@@ -561,56 +564,71 @@ pub async fn rescue_chunked_pack(
                     anyhow::Ok(())
                 }
                 .await;
+                // After a failure the connection may be dead, or a late
+                // error reply may still arrive on it. Error replies carry
+                // no key, so the next chunk would take it as its own.
+                let mut lost_node = None;
                 if result.is_err() {
-                    // The connection may be dead, or a late error reply
-                    // may still arrive on it. Error replies carry no
-                    // key, so the next chunk would take it as its own.
-                    match wsclient::connect(ws_url).await {
-                        Ok(fresh) => *conn = fresh,
-                        Err(e) => tracing::warn!("reconnect after failed chunk: {e:#}"),
+                    match tokio::time::timeout(timeout_per_op, wsclient::connect(ws_url)).await {
+                        Ok(Ok(fresh)) => *conn = fresh,
+                        Ok(Err(e)) => lost_node = Some(format!("{e:#}")),
+                        Err(_) => lost_node = Some(format!("no answer after {timeout_per_op:?}")),
                     }
                 }
-                (i, chunk_hash, result)
+                (i, chunk_hash, result, lost_node)
             }
         })
         .buffer_unordered(actual_parallelism);
 
-    let mut rescued = 0usize;
-    let mut failed: Vec<usize> = Vec::new();
+    let mut missing: BTreeSet<usize> = (1..=n as usize).collect();
     let mut first_error: Option<String> = None;
-    while let Some((i, chunk_hash, result)) = stream.next().await {
+    let mut lost_node: Option<String> = None;
+    while let Some((i, chunk_hash, result, lost)) = stream.next().await {
         match result {
-            Ok(()) => rescued += 1,
+            Ok(()) => {
+                missing.remove(&(i + 1));
+            }
             Err(e) => {
                 let detail = format!("chunk {} ({}): {e:#}", i + 1, hex_lower(&chunk_hash));
                 tracing::warn!("rescue failed for {detail}");
-                failed.push(i + 1);
                 first_error.get_or_insert(detail);
             }
+        }
+        if lost.is_some() {
+            // Every other chunk would only time out too.
+            lost_node = lost;
+            break;
         }
     }
     drop(stream);
 
-    let manifest_put = {
-        let mut conn = conns[0].lock().await;
-        wsclient::put_pack(&mut conn, &pack_wasm, manifest_bytes, timeout_per_op).await
+    let manifest_error = match lost_node {
+        Some(e) => Some(format!(
+            "stopped early, manifest not re-PUT: could not reconnect to the node: {e}"
+        )),
+        None => {
+            let mut conn = conns[0].lock().await;
+            wsclient::put_pack(&mut conn, &pack_wasm, manifest_bytes, timeout_per_op)
+                .await
+                .err()
+                .map(|e| format!("PUT manifest: {e:#}"))
+        }
     };
 
-    let Some(first_error) = first_error else {
-        manifest_put.context("PUT manifest")?;
-        return Ok(rescued);
-    };
-    failed.sort_unstable();
-    let failed: Vec<String> = failed.iter().map(usize::to_string).collect();
-    let manifest_note = match manifest_put {
-        Ok(_) => String::new(),
-        Err(e) => format!("; PUT manifest also failed: {e:#}"),
-    };
-    bail!(
-        "{} of {n} chunk(s) not rescued ({}); first error: {first_error}{manifest_note}",
-        failed.len(),
-        failed.join(", "),
-    )
+    let mut problems = Vec::new();
+    if let Some(first_error) = first_error {
+        let numbers: Vec<String> = missing.iter().map(usize::to_string).collect();
+        problems.push(format!(
+            "{} of {n} chunk(s) not rescued ({}); first error: {first_error}",
+            missing.len(),
+            numbers.join(", "),
+        ));
+    }
+    problems.extend(manifest_error);
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(n as usize)
 }
 
 /// Open up to `n` parallel WebSocket connections to the Freenet

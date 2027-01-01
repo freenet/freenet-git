@@ -280,7 +280,11 @@ jobs:
           # Classify the failure. The freenet-git remote helper surfaces
           # Freenet gateway backpressure as "contract queue full, try
           # again later" (repo-state probe) or "put timed out after N
-          # peer attempt(s)" (the PUTs). These are explicitly transient:
+          # peer attempt(s)" (the PUTs). Reading a pushed pack back can
+          # likewise time out: "get timed out after N peer attempt(s)" or
+          # "timed out waiting for GET response". (A "GET timed out,
+          # retrying" line is only progress and must not match.)
+          # These are explicitly transient:
           # the next push -- or the daily safety-net cron -- is the
           # retry, so they must NOT page #freenet-dev. (Same alert-fatigue
           # rationale as the paused rescue-demos schedule. The root cause
@@ -289,7 +293,7 @@ jobs:
           # or a job-timeout cancellation, which this step never sees as
           # an exit code) is a real failure and still alerts.
           transient=false
-          if [ "$rc" -ne 0 ] && grep -qiE 'contract queue full|try again later|put timed out|host backpressure or timeout' /tmp/push.log; then
+          if [ "$rc" -ne 0 ] && grep -qiE 'contract queue full|try again later|put timed out|get timed out after|timed out waiting for GET response|host backpressure or timeout' /tmp/push.log; then
             transient=true
             echo "::warning::mirror push failed on transient Freenet gateway backpressure (rc=$rc); the next push / daily cron is the retry. Not alerting Matrix."
           fi

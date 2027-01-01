@@ -28,7 +28,8 @@ type Hash = [u8; 32];
 /// Every test calls this before anything reads the environment.
 fn use_temp_cache() {
     static DIR: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
-        let dir = tempfile::tempdir().unwrap();
+        // A static is never dropped, so keep it out of the system temp dir.
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         std::env::set_var("FREENET_GIT_PACK_CACHE_DIR", dir.path());
         std::env::remove_var("FREENET_GIT_PACK_CACHE");
         std::env::remove_var("FREENET_GIT_CHUNK_RETRIES");
@@ -55,6 +56,9 @@ struct Node {
     lose: HashSet<Hash>,
     /// Close the connection on a GET of these.
     hang_up_on: HashSet<ContractInstanceId>,
+    /// After a GET of these, accept connections but never answer again.
+    wedge_on: HashSet<ContractInstanceId>,
+    wedged: bool,
     /// Answer the next GET of these with a transient error.
     time_out_once: HashSet<ContractInstanceId>,
     gets: Vec<ContractInstanceId>,
@@ -87,6 +91,7 @@ impl Node {
                 if self.hang_up_on.contains(&key) {
                     return None;
                 }
+                self.wedged |= self.wedge_on.contains(&key);
                 if self.time_out_once.remove(&key) {
                     return Some(Err(ErrorKind::OperationError {
                         cause: "get timed out after 1 peer attempt(s)".into(),
@@ -110,6 +115,9 @@ impl Node {
 }
 
 async fn serve(stream: TcpStream, node: Arc<Mutex<Node>>) {
+    if node.lock().unwrap().wedged {
+        std::future::pending::<()>().await;
+    }
     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
     while let Some(Ok(msg)) = ws.next().await {
         let Message::Binary(bytes) = msg else {
@@ -119,6 +127,9 @@ async fn serve(stream: TcpStream, node: Arc<Mutex<Node>>) {
         let Some(answer) = node.lock().unwrap().answer(req) else {
             return;
         };
+        if node.lock().unwrap().wedged {
+            std::future::pending::<()>().await;
+        }
         let answer = bincode::serialize(&answer).unwrap();
         if ws.send(Message::Binary(answer.into())).await.is_err() {
             return;
@@ -186,10 +197,10 @@ async fn publish_fails_before_the_manifest_when_the_node_lost_a_chunk() {
     })
     .await;
 
-    let err = publish(&url, bytes).await.expect_err("chunk 1 is gone");
+    let err = publish(&url, bytes).await.expect_err("chunk 2/3 is gone");
 
     let err = format!("{err:#}");
-    assert!(err.contains("re-GET chunk 1 for verification"), "{err}");
+    assert!(err.contains("re-GET chunk 2/3 for verification"), "{err}");
     assert!(!node.lock().unwrap().puts.contains(&hash(&manifest)));
 }
 
@@ -257,7 +268,6 @@ async fn rescue_continues_past_a_missing_chunk_and_still_fails() {
         node.lock().unwrap().puts,
         [&chunks[1], &chunks[2], &manifest].map(|b| hash(b))
     );
-    // `rescue` prints only the outermost message, so it must say it all.
     let err = err.to_string();
     assert!(err.contains("1 of 3 chunk(s) not rescued (1)"), "{err}");
     assert!(err.contains(&hex::encode(hash(&chunks[0]))), "{err}");
@@ -282,4 +292,29 @@ async fn rescue_continues_after_the_node_drops_the_connection() {
         node.lock().unwrap().puts,
         [&chunks[1], &chunks[2], &manifest].map(|b| hash(b))
     );
+}
+
+#[tokio::test]
+async fn rescue_gives_up_when_the_node_stops_answering() {
+    let (_, chunks, manifest) = pack(8, 3);
+    let mut node = Node {
+        wedge_on: HashSet::from([*key_of(hash(&chunks[0])).id()]),
+        ..Node::default()
+    };
+    chunks.iter().chain([&manifest]).for_each(|b| node.store(b));
+    let (url, node) = start(node).await;
+
+    let rescue = rescue_chunked_pack(&url, WASM, hash(&manifest), 1, Duration::from_secs(1));
+    let err = tokio::time::timeout(Duration::from_secs(20), rescue)
+        .await
+        .expect("rescue must not hang")
+        .expect_err("nothing was rescued");
+
+    assert!(node.lock().unwrap().puts.is_empty());
+    let err = err.to_string();
+    assert!(
+        err.contains("3 of 3 chunk(s) not rescued (1, 2, 3)"),
+        "{err}"
+    );
+    assert!(err.contains("could not reconnect"), "{err}");
 }

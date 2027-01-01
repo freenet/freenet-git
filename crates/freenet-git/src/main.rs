@@ -755,7 +755,8 @@ fn rescue(
                     .count();
                 if chunked > 0 {
                     eprintln!(
-                        "note: --from does not apply to {chunked} chunked bundle(s);                          their chunks can only be fetched, not rebuilt"
+                        "note: --from does not apply to {chunked} chunked bundle(s); \
+                         their chunks can only be fetched, not rebuilt"
                     );
                 }
                 std::sync::Arc::new(map)

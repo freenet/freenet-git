@@ -1210,7 +1210,8 @@ where
     Ok(bytes)
 }
 
-/// Default total attempts (first try included) for one clone/fetch GET
+/// Default total attempts (first try included) for one clone, fetch or
+/// publish-verification GET
 /// of a manifest, chunk or single pack. See [`retry_transient_get`].
 pub const DEFAULT_FETCH_GET_ATTEMPTS: u32 = 3;
 
