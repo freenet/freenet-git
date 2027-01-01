@@ -16,6 +16,7 @@ use fake_gateway::{FakeGateway, Reply};
 use freenet_git_cli::ids::repo_contract_id_from_prefix;
 use freenet_git_cli::state_init::initial_repo_state;
 use freenet_git_cli::REPO_CONTRACT_WASM;
+use freenet_git_identity::{write_bundle, DecryptedBundle, RepoRegistryEntry};
 use freenet_git_types::signing::sign_ref_entry;
 use freenet_git_types::{RepoParams, RepoState};
 
@@ -124,6 +125,54 @@ async fn list_refuses_a_state_of_another_owner() {
     let out = list(&params, &state).await;
     assert_refused(&out, "owner pubkey does not match");
     assert!(out.stdout.is_empty(), "no ref may reach git: {out:?}");
+}
+
+/// `list` hides such a name, so git would take every push to it for a new
+/// branch and skip its check that the push is a fast-forward.
+#[tokio::test]
+async fn push_refuses_a_ref_name_that_list_leaves_out() {
+    let owner = SigningKey::from_bytes(&[7u8; 32]);
+    let (params, state) = signed_repo();
+    let gateway = serve(&params, &state).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+
+    let mut bundle = DecryptedBundle::new("t".into(), "t@example.com".into());
+    bundle.repos.push(RepoRegistryEntry {
+        repo_secret: owner.to_bytes().to_vec(),
+        repo_public: owner.verifying_key().to_bytes().to_vec(),
+        prefix: params.prefix.clone(),
+        display_name: "repo".into(),
+    });
+    let identity = dir.path().join("id.bundle");
+    write_bundle(&bundle, "", &identity).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-remote-freenet"));
+    cmd.args(["origin", &format!("freenet:{}", params.prefix)])
+        .env("FREENET_GIT_WS_URL", gateway.url())
+        .env("FREENET_GIT_IDENTITY", &identity)
+        .env("FREENET_GIT_PACK_CACHE", "off")
+        .env("GIT_DIR", dir.path().join(".git"));
+    let out = run(cmd, "push refs/heads/main:refs/heads/a\u{202e}b\n\n").await;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("error refs/heads/a\u{202e}b "),
+        "{out:?}"
+    );
+    assert_eq!(gateway.puts(), vec![], "nothing may be published");
 }
 
 #[tokio::test]

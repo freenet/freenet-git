@@ -263,6 +263,13 @@ mod tests {
         assert_eq!(decoded.chunk_len(1), 50);
     }
 
+    /// More hashes than the decoder reserves room for up front.
+    #[test]
+    fn round_trip_manifest_with_many_chunks() {
+        let m = ChunkedPackManifestV1::from_chunks(1, &vec![vec![0xAA]; 3000]);
+        assert_eq!(ChunkedPackManifestV1::from_bytes(&m.to_bytes()), Ok(m));
+    }
+
     #[test]
     fn rejects_zero_chunk_count() {
         let m = ChunkedPackManifestV1 {

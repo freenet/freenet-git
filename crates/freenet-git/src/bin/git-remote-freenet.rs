@@ -425,14 +425,17 @@ fn is_listable_ref_name(name: &str) -> bool {
     })
 }
 
+/// What to tell the user about a name [`is_listable_ref_name`] refuses.
+const UNLISTABLE_REF_NAME: &str =
+    "its name has a space, a control character or a text-direction override";
+
 /// Write the reply to git's `list` command.
 fn write_ref_list<W: Write>(state: &RepoState, out: &mut W) -> Result<()> {
     // Emit refs.
     for (name, entry) in &state.refs {
         if !is_listable_ref_name(name) {
             eprintln!(
-                "warning: skipping ref \"{}\": its name has a space, a control character \
-                 or a text-direction mark",
+                "warning: skipping ref \"{}\": {UNLISTABLE_REF_NAME}",
                 name.escape_default()
             );
             continue;
@@ -446,8 +449,7 @@ fn write_ref_list<W: Write>(state: &RepoState, out: &mut W) -> Result<()> {
             writeln!(out, "@{} HEAD", default.value)?;
         } else {
             eprintln!(
-                "warning: ignoring default branch \"{}\": its name has a space, a control \
-                 character or a text-direction mark",
+                "warning: ignoring default branch \"{}\": {UNLISTABLE_REF_NAME}",
                 default.value.escape_default()
             );
         }
@@ -1141,6 +1143,12 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
             let (force, src, dst) = parse_push_spec(spec)?;
             if src.is_empty() {
                 error_lines.push(format!("error {dst} delete-ref not supported in Phase 1.0"));
+                continue;
+            }
+            // `list` hides such a ref, so git takes it for a new one and does
+            // not check that the push is a fast-forward.
+            if !is_listable_ref_name(&dst) {
+                error_lines.push(format!("error {dst} {UNLISTABLE_REF_NAME}"));
                 continue;
             }
             let new_target = git_resolve_ref(&env.git_dir, &src)?;
