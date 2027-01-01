@@ -85,7 +85,7 @@ use std::path::Path;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Bundle file magic for the *current* on-disk format generation.
 ///
@@ -135,6 +135,15 @@ pub mod kdf_min {
     /// Minimum p.
     pub const P: u32 = 1;
 }
+
+/// Maximum scrypt cost (`N * r * p`) a bundle may declare: eight times
+/// what [`KdfParams::fresh`] uses, or 1 GiB of memory at p=1.
+///
+/// The parameters come from the bundle header and are used before anything
+/// can authenticate them, so a damaged header must not be able to exhaust
+/// memory. Raising [`kdf_min`] beyond this needs this raised first, in an
+/// earlier release.
+const MAX_KDF_COST: u128 = 1 << 23;
 
 /// Errors returned by the identity bundle code.
 ///
@@ -233,7 +242,19 @@ impl KdfParams {
         Ok(())
     }
 
-    fn derive_key(&self, passphrase: &str) -> Result<[u8; 32], BundleError> {
+    fn enforce_maximum(&self) -> Result<(), BundleError> {
+        // Capping the shift at 63 keeps the product below 2^127.
+        let n = 1u128 << self.log_n.min(63);
+        if n * u128::from(self.r) * u128::from(self.p) > MAX_KDF_COST {
+            return Err(BundleError::Decode(format!(
+                "KDF parameters too large: log_n = {}, r = {}, p = {}",
+                self.log_n, self.r, self.p
+            )));
+        }
+        Ok(())
+    }
+
+    fn derive_key(&self, passphrase: &str) -> Result<Zeroizing<[u8; 32]>, BundleError> {
         // Empty passphrase is a sentinel for "unencrypted at rest": the
         // key is publicly derivable (all zeros) so anyone with the file
         // can open it. Used when the bundle file itself lives in an
@@ -249,13 +270,14 @@ impl KdfParams {
         // bundles produced under the old floor would suddenly fail to
         // open after an upgrade.
         if passphrase.is_empty() {
-            return Ok([0u8; 32]);
+            return Ok(Zeroizing::new([0u8; 32]));
         }
         self.enforce_minimum()?;
+        self.enforce_maximum()?;
         let params = scrypt::Params::new(self.log_n, self.r, self.p, 32)
             .map_err(|e| BundleError::Crypto(format!("scrypt params: {e}")))?;
-        let mut out = [0u8; 32];
-        scrypt::scrypt(passphrase.as_bytes(), &self.salt, &params, &mut out)
+        let mut out = Zeroizing::new([0u8; 32]);
+        scrypt::scrypt(passphrase.as_bytes(), &self.salt, &params, out.as_mut())
             .map_err(|e| BundleError::Crypto(format!("scrypt: {e}")))?;
         Ok(out)
     }
@@ -268,19 +290,24 @@ impl KdfParams {
 /// fresh repo means a fresh keypair. The bundle's "default" identity
 /// (`secret_key` / `public_key` at the top level) is reserved for
 /// future per-user signing — PR comments and reviews in Phase 2.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Dropping an entry zeroizes `repo_secret`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct RepoRegistryEntry {
     /// ed25519 secret key for THIS repo.
     #[serde(with = "serde_bytes")]
     pub repo_secret: Vec<u8>,
     /// ed25519 public key for THIS repo.
     #[serde(with = "serde_bytes")]
+    #[zeroize(skip)]
     pub repo_public: Vec<u8>,
     /// The base58 prefix derived from `repo_public`. This IS the URL
     /// (modulo the `freenet:` scheme and an optional label). Cached
     /// here so we don't recompute on every CLI invocation.
+    #[zeroize(skip)]
     pub prefix: String,
     /// Display name (typically the repo name; used as the URL label).
+    #[zeroize(skip)]
     pub display_name: String,
 }
 
@@ -299,7 +326,7 @@ impl std::fmt::Debug for RepoRegistryEntry {
 }
 
 /// Decrypted bundle contents. Held in memory for the duration of one CLI
-/// invocation, then dropped (which zeroizes the secret).
+/// invocation, then dropped (which zeroizes the secrets).
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct DecryptedBundle {
     /// ed25519 secret key bytes (32 bytes).
@@ -314,7 +341,8 @@ pub struct DecryptedBundle {
     /// Email.
     #[zeroize(skip)]
     pub email: String,
-    /// Repos this identity has created.
+    /// Repos this identity has created. Skipped here because each entry
+    /// zeroizes its own secret on drop.
     #[zeroize(skip)]
     pub repos: Vec<RepoRegistryEntry>,
 }
@@ -340,7 +368,7 @@ impl DecryptedBundle {
         let signing = SigningKey::generate(&mut OsRng);
         let verifying = signing.verifying_key();
         Self {
-            secret_key: signing.to_bytes().to_vec(),
+            secret_key: Zeroizing::new(signing.to_bytes()).to_vec(),
             public_key: verifying.to_bytes().to_vec(),
             name,
             email,
@@ -352,10 +380,11 @@ impl DecryptedBundle {
     /// returned key carries its own zero-on-drop semantics from
     /// ed25519-dalek.
     pub fn signing_key(&self) -> Result<SigningKey, BundleError> {
-        let bytes: [u8; 32] = self
+        let bytes: Zeroizing<[u8; 32]> = self
             .secret_key
             .as_slice()
             .try_into()
+            .map(Zeroizing::new)
             .map_err(|_| BundleError::Decode("secret_key wrong length".into()))?;
         Ok(SigningKey::from_bytes(&bytes))
     }
@@ -459,7 +488,7 @@ mod v1 {
     use chacha20poly1305::XChaCha20Poly1305;
     use rand::{rngs::OsRng, RngCore};
     use serde::{Deserialize, Serialize};
-    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
     /// Frozen v1 magic constant. MUST NOT be replaced with
     /// `super::BUNDLE_MAGIC`: when v2 ships and the top-level magic
@@ -475,6 +504,9 @@ mod v1 {
     /// Frozen v1 version constant. MUST NOT be replaced with
     /// `super::BUNDLE_VERSION`. Same rationale as [`MAGIC`].
     pub(super) const VERSION: u32 = 1;
+
+    /// XChaCha20-Poly1305 nonce length in bytes.
+    const NONCE_LEN: usize = 24;
 
     /// v1 bundle envelope as it lives on disk.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,12 +537,13 @@ mod v1 {
     pub(super) fn seal(bundle: &DecryptedBundle, passphrase: &str) -> Result<Vec<u8>, BundleError> {
         let kdf = KdfParams::fresh();
         let key_bytes = kdf.derive_key(passphrase)?;
-        let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(&key_bytes));
+        let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(key_bytes.as_slice()));
 
-        let mut nonce = vec![0u8; 24];
+        let mut nonce = vec![0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
 
         let payload_bytes = bincode::serialize(bundle)
+            .map(Zeroizing::new)
             .map_err(|e| BundleError::Crypto(format!("serialize bundle: {e}")))?;
         let aad = associated_data(&kdf)?;
         let ciphertext = cipher
@@ -522,9 +555,6 @@ mod v1 {
                 },
             )
             .map_err(|_| BundleError::Crypto("encrypt".into()))?;
-
-        let mut key_zero = key_bytes;
-        key_zero.zeroize();
 
         let envelope = Envelope {
             magic: MAGIC,
@@ -554,8 +584,15 @@ mod v1 {
                 max_supported: VERSION,
             });
         }
+        // `GenericArray::from_slice` panics on a length mismatch.
+        if envelope.nonce.len() != NONCE_LEN {
+            return Err(BundleError::Decode(format!(
+                "nonce must be {NONCE_LEN} bytes, got {}",
+                envelope.nonce.len()
+            )));
+        }
         let key_bytes = envelope.kdf.derive_key(passphrase)?;
-        let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(&key_bytes));
+        let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(key_bytes.as_slice()));
 
         let aad = associated_data(&envelope.kdf)?;
         let plaintext = cipher
@@ -566,10 +603,8 @@ mod v1 {
                     aad: &aad,
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| BundleError::Decrypt)?;
-
-        let mut key_zero = key_bytes;
-        key_zero.zeroize();
 
         bincode::deserialize::<DecryptedBundle>(&plaintext)
             .map_err(|e| BundleError::Decode(e.to_string()))
@@ -616,40 +651,42 @@ pub fn read_bundle(path: &Path, passphrase: &str) -> Result<DecryptedBundle, Bun
     open(&bytes, passphrase)
 }
 
+/// Write `bytes` to a new private file beside `path`, then rename it into
+/// place, so readers see either the old bundle or the complete new one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
     use std::io::Write;
     let parent = path.parent().unwrap_or(Path::new("."));
     let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        ".{}.{:016x}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        OsRng.next_u64()
     ));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let mut f = create_private(&tmp)?;
+    let result = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
+    if result.is_err() {
+        // Best effort: the write error is the one worth reporting.
+        let _ = std::fs::remove_file(&tmp);
     }
-    set_perms_0600(&tmp)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(result?)
 }
 
-#[cfg(unix)]
-fn set_perms_0600(path: &Path) -> Result<(), BundleError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(0o600);
-    std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_perms_0600(_path: &Path) -> Result<(), BundleError> {
+/// Create `path` for writing, with mode 0600 from the start on Unix.
+///
+/// Fails if anything already exists at `path`. That includes a symlink,
+/// which `create_new` (`O_CREAT | O_EXCL`) never follows.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     // On non-Unix, rely on the default ACLs. (Phase 1 ships Unix-first.)
-    Ok(())
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
 }
 
 fn hex_short(bytes: &[u8]) -> String {
@@ -730,6 +767,116 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "bundle on disk must be 0600");
         }
+    }
+
+    #[test]
+    fn excessive_kdf_cost_is_a_decode_error() {
+        // Any of these would exhaust memory or run for hours.
+        for (log_n, r, p) in [(45, 8, 1), (255, 8, 1), (17, 1 << 26, 1), (17, 8, 1 << 26)] {
+            let kdf = KdfParams {
+                log_n,
+                r,
+                p,
+                ..KdfParams::fresh()
+            };
+            match kdf.derive_key("pw") {
+                Err(BundleError::Decode(msg)) => assert!(msg.contains("KDF"), "msg: {msg}"),
+                other => panic!("{kdf:?}: expected Decode, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_nonce_length_is_a_decode_error() {
+        let bundle = DecryptedBundle::new("X".into(), "x@e.com".into());
+        let sealed = seal(&bundle, "").unwrap();
+        for len in [0, 5, 23, 25] {
+            let mut envelope: v1::Envelope = bincode::deserialize(&sealed).unwrap();
+            envelope.nonce = vec![0u8; len];
+            let damaged = bincode::serialize(&envelope).unwrap();
+            match open(&damaged, "") {
+                Err(BundleError::Decode(msg)) => assert!(msg.contains("nonce"), "msg: {msg}"),
+                other => panic!("nonce of {len} bytes: expected Decode, got {other:?}"),
+            }
+        }
+    }
+
+    /// Names of everything in `dir`, sorted.
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bundle_leaves_unrelated_files_alone() {
+        // `.id.bundle.tmp` is the fixed temporary name that releases up
+        // to 0.1.28 used.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("unrelated");
+        std::fs::write(&target, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(".id.bundle.tmp")).unwrap();
+
+        let path = dir.path().join("id.bundle");
+        let bundle = DecryptedBundle::new("X".into(), "x@e.com".into());
+        write_bundle(&bundle, "", &path).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(read_bundle(&path, "").unwrap().name, "X");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_sets_mode_at_creation_and_never_reuses_a_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let fresh = dir.path().join("fresh");
+        let file = create_private(&fresh).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let link = dir.path().join("link");
+        let missing = dir.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        for taken in [&fresh, &link] {
+            let err = create_private(taken).expect_err("path is taken");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn types_holding_secrets_zeroize_on_drop() {
+        fn check<T: ZeroizeOnDrop>() {}
+        check::<DecryptedBundle>();
+        check::<RepoRegistryEntry>();
+    }
+
+    #[test]
+    fn write_bundle_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = DecryptedBundle::new("X".into(), "x@e.com".into());
+
+        // Success, including replacing an existing bundle.
+        let path = dir.path().join("id.bundle");
+        write_bundle(&bundle, "", &path).unwrap();
+        write_bundle(&bundle, "", &path).unwrap();
+        assert_eq!(dir_entries(dir.path()), ["id.bundle"]);
+
+        // Failure: a file cannot be renamed over a directory.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(matches!(
+            write_bundle(&bundle, "", &blocked),
+            Err(BundleError::Io(_))
+        ));
+        assert_eq!(dir_entries(dir.path()), ["blocked", "id.bundle"]);
     }
 
     #[test]
