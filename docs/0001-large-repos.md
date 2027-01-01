@@ -92,9 +92,11 @@ Failure modes:
 - **Crash during 5:** repo state never advances. User retries; the
   push is idempotent because all the chunks and the manifest are
   content-addressed.
-- **The forbidden case** — repo state advances while chunks are not
-  yet remotely retrievable — is impossible because step 5 only
-  happens after step 2 and 4 have re-GET-verified.
+- **The forbidden case** is the repo state advancing to chunks the
+  local node does not hold. It cannot happen, because step 5 only runs
+  after steps 2 and 4 have read everything back from the node,
+  bypassing the on-disk pack cache. The node may answer from its own
+  store, so this does not prove that other peers hold the chunks.
 
 #### SinglePack vs ChunkedPack threshold (one rule)
 

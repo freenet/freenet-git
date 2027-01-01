@@ -396,7 +396,8 @@ slow network the clone keeps going after a retry line such as
 disables retrying). If every attempt times out, the node or the network
 is not answering; check the node is running and try again later.
 Chunks that did arrive are cached, so a second attempt only fetches the
-rest.
+rest. The same retries apply when a push of a large pack reads its chunks
+back from the node to check them.
 
 ### `exhausted all peers` during clone or fetch
 

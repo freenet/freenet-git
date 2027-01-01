@@ -10,9 +10,11 @@
 //! 5. (Caller) Sign and submit the BundleAdd delta to the repo contract.
 //! ```
 //!
-//! The forbidden case (the repo state advancing while the chunks or
-//! manifest are not yet remotely retrievable) is impossible because
-//! step 5 only runs after step 2 and step 4 have re-GET-verified.
+//! Step 5 only runs after steps 2 and 4 have read everything back from
+//! the local node, bypassing the on-disk pack cache, so the repo state
+//! never advances to a bundle the node does not hold. This does not
+//! prove that other peers hold it: the node may answer from its own
+//! store.
 //! Crashes between steps 1 and 5 produce harmless orphan contracts on
 //! the network; the next push does not reference them and they evict
 //! naturally.
@@ -39,6 +41,7 @@
 //! See [`docs/0001-large-repos.md`](../../../../docs/0001-large-repos.md)
 //! for the full design.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -211,7 +214,7 @@ where
                 let mut conn = conn.lock().await;
                 wsclient::put_pack(&mut conn, &pack_wasm, chunk, timeout_per_op)
                     .await
-                    .with_context(|| format!("PUT chunk {i}"))?;
+                    .with_context(|| format!("PUT chunk {}/{n}", i + 1))?;
                 anyhow::Ok(())
             }
         })
@@ -222,12 +225,14 @@ where
         on_step(PublishPhase::PutChunk, puts_completed, n);
     }
 
-    // Phase 2: re-GET every chunk in parallel and verify BLAKE3.
-    // (The BLAKE3 check inside `wsclient::get_pack` already enforces
+    // Phase 2: re-GET every chunk from the node, not from the pack
+    // cache that the PUTs above just filled, and verify BLAKE3.
+    // (The BLAKE3 check inside `get_pack_uncached` already enforces
     // content-addressing, so the explicit `got_hash != expected_hash`
     // check below is belt-and-braces; we keep it because the
     // post-publish verification phase is the one place where a
     // host-level bug should not silently slip through.)
+    let attempts = wsclient::fetch_get_attempts_from_env();
     let mut verifies_completed: u32 = 0;
     let mut verify_stream =
         futures::stream::iter(manifest.chunk_hashes.iter().copied().enumerate())
@@ -235,15 +240,27 @@ where
                 let conn = conns[i % conns.len()].clone();
                 let pack_wasm = pack_wasm.clone();
                 async move {
-                    let mut conn = conn.lock().await;
-                    let got =
-                        wsclient::get_pack(&mut conn, &pack_wasm, expected_hash, timeout_per_op)
+                    let got = wsclient::retry_transient_get(
+                        attempts,
+                        &format!("chunk {}/{n}", i + 1),
+                        async || {
+                            let mut conn = conn.lock().await;
+                            wsclient::get_pack_uncached(
+                                &mut conn,
+                                &pack_wasm,
+                                expected_hash,
+                                timeout_per_op,
+                            )
                             .await
-                            .with_context(|| format!("re-GET chunk {i} for verification"))?;
+                        },
+                    )
+                    .await
+                    .with_context(|| format!("re-GET chunk {}/{n} for verification", i + 1))?;
                     let got_hash = *blake3::hash(&got).as_bytes();
                     if got_hash != expected_hash {
                         bail!(
-                            "chunk {i} verification failed: got {} expected {}",
+                            "chunk {}/{n} verification failed: got {} expected {}",
+                            i + 1,
                             hex_lower(&got_hash),
                             hex_lower(&expected_hash),
                         );
@@ -276,12 +293,12 @@ where
 
     // Phase 4: re-GET the manifest and verify byte-for-byte.
     on_step(PublishPhase::VerifyManifest, 1, 1);
-    let got_manifest = {
+    let got_manifest = wsclient::retry_transient_get(attempts, "manifest", async || {
         let mut conn = conns[0].lock().await;
-        wsclient::get_pack(&mut conn, &pack_wasm, manifest_hash, timeout_per_op)
-            .await
-            .context("re-GET manifest for verification")?
-    };
+        wsclient::get_pack_uncached(&mut conn, &pack_wasm, manifest_hash, timeout_per_op).await
+    })
+    .await
+    .context("re-GET manifest for verification")?;
     if got_manifest != manifest_bytes {
         bail!("manifest re-GET returned different bytes");
     }
@@ -490,6 +507,128 @@ fn assemble_chunks(received: Vec<Option<Vec<u8>>>, expected_total_size: u64) -> 
         );
     }
     Ok(assembled)
+}
+
+/// Re-PUT every chunk of a [`ObjectBundle::ChunkedPack`], then its
+/// manifest, and return how many chunks were re-PUT.
+///
+/// A chunk that fails does not stop the others or the manifest: every
+/// piece kept alive is one less to recover later. The call still
+/// returns an error naming the failed chunks, because the bundle cannot
+/// be cloned without them. It stops early only if the node itself can
+/// no longer be reached.
+///
+/// Chunks run in parallel across `parallelism` connections. Each chunk
+/// task holds one connection for its GET-then-PUT pair, so the host's
+/// per-connection request order is preserved.
+pub async fn rescue_chunked_pack(
+    ws_url: &str,
+    pack_wasm: &[u8],
+    manifest_hash: [u8; 32],
+    parallelism: usize,
+    timeout_per_op: Duration,
+) -> Result<usize> {
+    if parallelism == 0 {
+        bail!("rescue_chunked_pack: zero parallelism");
+    }
+
+    // The manifest GET gets its own connection: the chunk count it
+    // returns decides the pool size.
+    let manifest_bytes = {
+        let mut conn = wsclient::connect(ws_url).await?;
+        wsclient::get_pack(&mut conn, pack_wasm, manifest_hash, timeout_per_op)
+            .await
+            .with_context(|| format!("GET manifest {}", hex_lower(&manifest_hash)))?
+    };
+    let manifest = ChunkedPackManifestV1::from_bytes(&manifest_bytes).context("decode manifest")?;
+
+    let n = manifest.chunk_count;
+    let conns = open_pool(ws_url, parallelism.min((n as usize).max(1))).await?;
+    let actual_parallelism = conns.len();
+    let pack_wasm = Arc::new(pack_wasm.to_vec());
+
+    let mut stream = futures::stream::iter(manifest.chunk_hashes.iter().copied().enumerate())
+        .map(|(i, chunk_hash)| {
+            let conn = conns[i % conns.len()].clone();
+            let pack_wasm = pack_wasm.clone();
+            async move {
+                let mut conn = conn.lock().await;
+                let result = async {
+                    let bytes =
+                        wsclient::get_pack(&mut conn, &pack_wasm, chunk_hash, timeout_per_op)
+                            .await
+                            .context("GET")?;
+                    wsclient::put_pack(&mut conn, &pack_wasm, bytes, timeout_per_op)
+                        .await
+                        .context("PUT")?;
+                    anyhow::Ok(())
+                }
+                .await;
+                // After a failure the connection may be dead, or a late
+                // error reply may still arrive on it. Error replies carry
+                // no key, so the next chunk would take it as its own.
+                let mut lost_node = None;
+                if result.is_err() {
+                    match tokio::time::timeout(timeout_per_op, wsclient::connect(ws_url)).await {
+                        Ok(Ok(fresh)) => *conn = fresh,
+                        Ok(Err(e)) => lost_node = Some(format!("{e:#}")),
+                        Err(_) => lost_node = Some(format!("no answer after {timeout_per_op:?}")),
+                    }
+                }
+                (i, chunk_hash, result, lost_node)
+            }
+        })
+        .buffer_unordered(actual_parallelism);
+
+    let mut missing: BTreeSet<usize> = (1..=n as usize).collect();
+    let mut first_error: Option<String> = None;
+    let mut lost_node: Option<String> = None;
+    while let Some((i, chunk_hash, result, lost)) = stream.next().await {
+        match result {
+            Ok(()) => {
+                missing.remove(&(i + 1));
+            }
+            Err(e) => {
+                let detail = format!("chunk {} ({}): {e:#}", i + 1, hex_lower(&chunk_hash));
+                tracing::warn!("rescue failed for {detail}");
+                first_error.get_or_insert(detail);
+            }
+        }
+        if lost.is_some() {
+            // Every other chunk would only time out too.
+            lost_node = lost;
+            break;
+        }
+    }
+    drop(stream);
+
+    let manifest_error = match lost_node {
+        Some(e) => Some(format!(
+            "stopped early, manifest not re-PUT: could not reconnect to the node: {e}"
+        )),
+        None => {
+            let mut conn = conns[0].lock().await;
+            wsclient::put_pack(&mut conn, &pack_wasm, manifest_bytes, timeout_per_op)
+                .await
+                .err()
+                .map(|e| format!("PUT manifest: {e:#}"))
+        }
+    };
+
+    let mut problems = Vec::new();
+    if let Some(first_error) = first_error {
+        let numbers: Vec<String> = missing.iter().map(usize::to_string).collect();
+        problems.push(format!(
+            "{} of {n} chunk(s) not rescued ({}); first error: {first_error}",
+            missing.len(),
+            numbers.join(", "),
+        ));
+    }
+    problems.extend(manifest_error);
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(n as usize)
 }
 
 /// Open up to `n` parallel WebSocket connections to the Freenet
