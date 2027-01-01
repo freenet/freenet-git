@@ -744,6 +744,20 @@ fn rescue(
                     git_dir.display(),
                     map.len()
                 );
+                let chunked = rescue_set
+                    .iter()
+                    .filter(|(_, r)| {
+                        matches!(
+                            r.bundle,
+                            freenet_git_types::ObjectBundle::ChunkedPack { .. }
+                        )
+                    })
+                    .count();
+                if chunked > 0 {
+                    eprintln!(
+                        "note: --from does not apply to {chunked} chunked bundle(s);                          their chunks can only be fetched, not rebuilt"
+                    );
+                }
                 std::sync::Arc::new(map)
             } else {
                 std::sync::Arc::new(freenet_git_cli::local_pack::LocalPackMap::new())
@@ -817,7 +831,7 @@ fn rescue(
                     println!("ok {label} ({kind_label})");
                 }
                 BundleOutcome::Err { label, kind, error } => {
-                    errors.push(format!("  {label} ({kind}): {error}"));
+                    errors.push(format!("  {label} ({kind}): {error:#}"));
                 }
             }
         }
@@ -1013,7 +1027,7 @@ enum BundleOutcome {
 /// Drive a single bundle's GET-then-PUT cycle. Opens a fresh
 /// WebSocket connection for SinglePack rescues (the parallel driver
 /// in `rescue()` cannot share `&mut api` across bundles).
-/// ChunkedPack bundles delegate to `rescue_chunked` which manages
+/// ChunkedPack bundles delegate to `chunked::rescue_chunked_pack` which manages
 /// its own connection pool internally.
 async fn rescue_one_bundle(
     ws: &str,
@@ -1052,7 +1066,15 @@ async fn rescue_one_bundle(
             manifest_hash,
             chunk_count: declared_count,
             ..
-        } => match rescue_chunked(ws, pack_wasm, manifest_hash, timeout).await {
+        } => match freenet_git_cli::chunked::rescue_chunked_pack(
+            ws,
+            pack_wasm,
+            manifest_hash,
+            freenet_git_cli::chunked::parallelism_from_env(),
+            timeout,
+        )
+        .await
+        {
             Ok(n) => BundleOutcome::Ok {
                 label,
                 kind_label: format!("ChunkedPack, {n}/{declared_count} chunks"),
@@ -1113,107 +1135,6 @@ async fn rescue_pack(
             Err(gateway_err).with_context(|| format!("GET pack {}", hex::encode(pack_hash)))
         }
     }
-}
-
-/// Rescue a chunked-pack bundle. Each chunk is GET'd then re-PUT;
-/// chunks run in parallel across a small pool of WS connections
-/// (default 8, override via `FREENET_GIT_PARALLEL_OPS`) so a
-/// hundreds-of-chunks rescue is hours instead of overnight.
-///
-/// A separate one-shot bootstrap connection handles the manifest GET
-/// (we need the chunk count to size the pool, and re-using this
-/// connection as pool member 0 would require pool-construction API
-/// contortion; one extra round-trip per bundle is cheap). The chunk
-/// pool then drives the per-chunk GET-then-PUT pairs in parallel,
-/// and the manifest re-PUT lands on the first chunk-pool connection
-/// at the end. Each chunk task takes exclusive use of one connection
-/// for the duration of its GET-then-PUT pair, so the host's
-/// per-connection request order is preserved.
-async fn rescue_chunked(
-    ws_url: &str,
-    pack_wasm: &[u8],
-    manifest_hash: [u8; 32],
-    timeout: Duration,
-) -> Result<usize> {
-    use futures::stream::StreamExt;
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
-
-    // Open one connection up front to fetch the manifest. We need the
-    // chunk count to pick the pool size, and re-using this connection
-    // as the first pool member would require a different pool API; the
-    // manifest GET is one round-trip so a separate connection is cheap.
-    let mut bootstrap = wsclient::connect(ws_url)
-        .await
-        .context("connect to local node")?;
-    let manifest_bytes = wsclient::get_pack(&mut bootstrap, pack_wasm, manifest_hash, timeout)
-        .await
-        .with_context(|| format!("GET manifest {}", hex::encode(manifest_hash)))?;
-    drop(bootstrap);
-
-    let manifest = freenet_git_types::chunked::ChunkedPackManifestV1::from_bytes(&manifest_bytes)
-        .context("decode manifest")?;
-
-    let n = manifest.chunk_count;
-    let parallelism = freenet_git_cli::chunked::parallelism_from_env();
-    let want = parallelism.min((n as usize).max(1));
-
-    // Open the chunk pool. Same graceful-degradation policy as
-    // chunked.rs: if the local node refuses extras we proceed with
-    // however many we got.
-    let mut pool: Vec<Arc<Mutex<freenet_stdlib::client_api::WebApi>>> = Vec::with_capacity(want);
-    for _ in 0..want {
-        match wsclient::connect(ws_url).await {
-            Ok(c) => pool.push(Arc::new(Mutex::new(c))),
-            Err(e) if !pool.is_empty() => {
-                tracing::warn!(
-                    "opened {}/{} parallel WS connections for rescue; falling back: {e:#}",
-                    pool.len(),
-                    want,
-                );
-                break;
-            }
-            Err(e) => return Err(e).context("open at least one WS connection for rescue"),
-        }
-    }
-    let actual_parallelism = pool.len();
-
-    // Each task GETs then PUTs one chunk on its assigned connection.
-    let pack_wasm: Arc<Vec<u8>> = Arc::new(pack_wasm.to_vec());
-    let mut stream = futures::stream::iter(manifest.chunk_hashes.iter().copied().enumerate())
-        .map(|(i, chunk_hash)| {
-            let conn = pool[i % pool.len()].clone();
-            let pack_wasm = pack_wasm.clone();
-            async move {
-                let mut conn = conn.lock().await;
-                let bytes = wsclient::get_pack(&mut conn, &pack_wasm, chunk_hash, timeout)
-                    .await
-                    .with_context(|| {
-                        format!("GET chunk {}/{} ({})", i + 1, n, hex::encode(chunk_hash))
-                    })?;
-                wsclient::put_pack(&mut conn, &pack_wasm, bytes, timeout)
-                    .await
-                    .with_context(|| format!("PUT chunk {}/{}", i + 1, n))?;
-                anyhow::Ok(())
-            }
-        })
-        .buffer_unordered(actual_parallelism);
-
-    let mut rescued = 0usize;
-    while let Some(result) = stream.next().await {
-        result?;
-        rescued += 1;
-    }
-    drop(stream);
-
-    // Re-PUT the manifest itself on the first connection.
-    {
-        let mut conn = pool[0].lock().await;
-        wsclient::put_pack(&mut conn, &pack_wasm, manifest_bytes, timeout)
-            .await
-            .context("PUT manifest")?;
-    }
-    Ok(rescued)
 }
 
 fn open_bundle_with_prompt(path: &std::path::Path) -> Result<DecryptedBundle> {

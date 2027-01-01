@@ -1114,12 +1114,35 @@ pub async fn get_pack(
     pack_hash: [u8; 32],
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    let cache = crate::pack_cache::PackCache::from_environment();
+    get_pack_via(cache.as_ref(), web_api, pack_wasm, pack_hash, timeout).await
+}
+
+/// [`get_pack`] without the on-disk cache: always asks the node.
+///
+/// For checking that a PUT was stored. [`put_pack`] writes the bytes to
+/// the cache, so [`get_pack`] would only compare them with themselves.
+pub async fn get_pack_uncached(
+    web_api: &mut WebApi,
+    pack_wasm: &[u8],
+    pack_hash: [u8; 32],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    get_pack_via(None, web_api, pack_wasm, pack_hash, timeout).await
+}
+
+async fn get_pack_via(
+    cache: Option<&crate::pack_cache::PackCache>,
+    web_api: &mut WebApi,
+    pack_wasm: &[u8],
+    pack_hash: [u8; 32],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let parameters = Parameters::from(pack_hash.to_vec());
     let code = ContractCode::from(pack_wasm.to_vec());
     let key = ContractKey::from_params_and_code(parameters, &code);
     let id = *key.id();
-    let cache = crate::pack_cache::PackCache::from_environment();
-    get_pack_with_fetcher(cache.as_ref(), pack_hash, move |_hash| async move {
+    get_pack_with_fetcher(cache, pack_hash, move |_hash| async move {
         get_state(web_api, id, false, timeout).await
     })
     .await
