@@ -353,6 +353,9 @@ async fn fetch_repo_state_from_registry(
     )
     .await?;
 
+    // Before the re-PUT below, so that bad bytes are not passed on either.
+    let repo_state = freenet_git_cli::repo_state::decode_fetched(&params, &state)?;
+
     if let GetSource::Legacy { index, instance } = source {
         let entry = &registry[index];
         eprintln!(
@@ -360,20 +363,12 @@ async fn fetch_repo_state_from_registry(
              migrating to current key",
             entry.generation, entry.note,
         );
-        // Re-PUT to current key. We send the same state bytes — the
-        // current contract's validate_state must accept them; if it
-        // doesn't, the contract has a backwards-incompatible change
-        // that needs a different migration strategy. We log and
-        // continue in that case so the user can still read the
-        // legacy state via the fallback path.
-        match wsclient::put_contract(
-            api,
-            repo_wasm,
-            params_bytes.clone(),
-            state.clone(),
-            ws_timeout(),
-        )
-        .await
+        // Re-PUT to current key. We send the same state bytes, which
+        // passed this build's validate_state above. The node can still
+        // refuse them or fail; we log and continue in that case so the
+        // user can still read the legacy state via the fallback path.
+        match wsclient::put_contract(api, repo_wasm, params_bytes.clone(), state, ws_timeout())
+            .await
         {
             Ok(_) => eprintln!("info: legacy state migrated to current contract key"),
             Err(e) => eprintln!(
@@ -383,7 +378,7 @@ async fn fetch_repo_state_from_registry(
         }
     }
 
-    Ok(RepoState::from_bytes(&state)?)
+    Ok(repo_state)
 }
 
 /// Render the repos an identity bundle can sign pushes for, for use in
@@ -415,14 +410,47 @@ fn handle_list<W: Write>(env: &HelperEnv, out: &mut W) -> Result<()> {
         fetch_repo_state(env, &mut api, &repo_wasm).await
     })?;
 
+    write_ref_list(&state, out)
+}
+
+/// Whether a ref name can go in the reply to `list` as it is. Git reads
+/// that reply by line and then by space. Bidirectional override marks
+/// make a name display as a different one.
+///
+/// The contract only limits the length of a name. Adding this rule there
+/// would reject states that are already published.
+fn is_listable_ref_name(name: &str) -> bool {
+    !name.chars().any(|c| {
+        c == ' ' || c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+/// Write the reply to git's `list` command.
+fn write_ref_list<W: Write>(state: &RepoState, out: &mut W) -> Result<()> {
     // Emit refs.
     for (name, entry) in &state.refs {
+        if !is_listable_ref_name(name) {
+            eprintln!(
+                "warning: skipping ref \"{}\": its name has a space, a control character \
+                 or a text-direction mark",
+                name.escape_default()
+            );
+            continue;
+        }
         let hex = hex::encode(entry.target);
         writeln!(out, "{hex} {name}")?;
     }
     // Emit HEAD as a symref pointer if default_branch is set.
     if let Some(default) = &state.default_branch {
-        writeln!(out, "@{} HEAD", default.value)?;
+        if is_listable_ref_name(&default.value) {
+            writeln!(out, "@{} HEAD", default.value)?;
+        } else {
+            eprintln!(
+                "warning: ignoring default branch \"{}\": its name has a space, a control \
+                 character or a text-direction mark",
+                default.value.escape_default()
+            );
+        }
     }
     writeln!(out)?;
     out.flush()?;
@@ -1866,11 +1894,105 @@ mod migration_tests {
         assert_eq!(gets[2], f.legacy_id);
         assert_eq!(f.gateway.puts()[0].0, f.current_id);
     }
+
+    /// State that does not validate must be neither returned nor
+    /// written forward to the current key.
+    #[tokio::test]
+    async fn invalid_predecessor_state_is_refused_and_not_written_forward() {
+        let f = stranded_repo().await;
+        let mut state = RepoState::from_bytes(&f.state_bytes).unwrap();
+        state.description.as_mut().unwrap().value = "altered".into();
+        f.gateway
+            .set_reply(f.legacy_id, Reply::State(state.to_bytes()));
+        let registry = &[ContractLineageEntry {
+            generation: 1,
+            code_hash: f.legacy_hash,
+            note: "0.1.3 repo-contract",
+        }];
+
+        let mut api = wsclient::connect(f.env.ws_url.as_str())
+            .await
+            .expect("connect");
+        let result = within(fetch_repo_state_from_registry(
+            &f.env,
+            &mut api,
+            &f.current_wasm,
+            registry,
+        ))
+        .await;
+
+        assert_eq!(f.gateway.puts(), vec![], "must not be written forward");
+        let err = format!("{:#}", result.expect_err("must be refused"));
+        assert!(err.contains("signature verification failed"), "{err}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `write_ref_list` for a state with these refs and default branch.
+    fn ref_list(names: &[&str], default_branch: &str) -> String {
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let params =
+            freenet_git_types::RepoParams::from_owner(&owner.verifying_key().to_bytes(), 12);
+        let mut state = freenet_git_cli::state_init::initial_repo_state(
+            &params,
+            &owner,
+            "repo",
+            "",
+            default_branch,
+        );
+        for name in names {
+            let entry =
+                freenet_git_types::signing::sign_ref_entry(&params, &owner, name, [0xAA; 20], 1, 0);
+            state.refs.insert(name.to_string(), entry);
+        }
+        let mut out = Vec::new();
+        write_ref_list(&state, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn ref_list_keeps_ordinary_and_non_ascii_names() {
+        let sha = "aa".repeat(20);
+        assert_eq!(
+            ref_list(
+                &["refs/heads/main", "refs/tags/caf\u{e9}"],
+                "refs/heads/main"
+            ),
+            [
+                format!("{sha} refs/heads/main\n"),
+                format!("{sha} refs/tags/caf\u{e9}\n"),
+                "@refs/heads/main HEAD\n\n".to_string(),
+            ]
+            .concat()
+        );
+    }
+
+    /// Git reads the list by line and then by space, so a name holding
+    /// either would be read as something other than one ref.
+    #[test]
+    fn ref_list_leaves_out_names_git_would_misread() {
+        let sha = "aa".repeat(20);
+        for bad in [
+            "refs/heads/a\nb",
+            "refs/heads/a\rb",
+            "refs/heads/a\0b",
+            "refs/heads/a\u{7f}b",
+            "refs/heads/a b",
+            "refs/heads/a\u{202a}b",
+            "refs/heads/a\u{202e}b",
+            "refs/heads/a\u{2066}b",
+            "refs/heads/a\u{2069}b",
+        ] {
+            assert_eq!(
+                ref_list(&[bad, "refs/heads/ok"], bad),
+                format!("{sha} refs/heads/ok\n\n"),
+                "{bad:?}"
+            );
+        }
+    }
 
     fn identity_bundle(repos: &[(&str, &str)]) -> DecryptedBundle {
         DecryptedBundle {
