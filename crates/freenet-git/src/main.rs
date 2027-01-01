@@ -641,7 +641,7 @@ fn rescue(
             timeout,
         )
         .await?;
-        let state = freenet_git_types::RepoState::from_bytes(&result.state)?;
+        let state = freenet_git_cli::repo_state::decode_fetched(&params, &result.state)?;
 
         // We deliberately do NOT re-PUT the repo state itself here.
         // Rescue's job is to refresh the *chunks* the network has

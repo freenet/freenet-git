@@ -230,7 +230,8 @@ mod serde_bytes_array_vec {
                 f.write_str("a sequence of 32-byte arrays")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                // The hint is a length read from the input, so cap it.
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
                 while let Some(b) = seq.next_element::<serde_bytes::ByteBuf>()? {
                     let arr: [u8; 32] = b
                         .as_ref()
@@ -262,6 +263,13 @@ mod tests {
         assert_eq!(decoded.chunk_len(1), 50);
     }
 
+    /// More hashes than the decoder reserves room for up front.
+    #[test]
+    fn round_trip_manifest_with_many_chunks() {
+        let m = ChunkedPackManifestV1::from_chunks(1, &vec![vec![0xAA]; 3000]);
+        assert_eq!(ChunkedPackManifestV1::from_bytes(&m.to_bytes()), Ok(m));
+    }
+
     #[test]
     fn rejects_zero_chunk_count() {
         let m = ChunkedPackManifestV1 {
@@ -274,6 +282,27 @@ mod tests {
         let bytes = m.to_bytes();
         let err = ChunkedPackManifestV1::from_bytes(&bytes).unwrap_err();
         assert!(matches!(err, ManifestError::Inconsistent(_)));
+    }
+
+    /// The list length in the encoded bytes is only a claim: decoding must
+    /// fail on the missing items, not reserve memory for them first.
+    #[test]
+    fn rejects_a_hash_list_shorter_than_its_declared_length() {
+        let header = ChunkedPackManifestV1 {
+            version: 1,
+            chunk_size: 1024,
+            total_size: 1024,
+            chunk_count: 1,
+            chunk_hashes: vec![],
+        }
+        .to_bytes();
+        let (fields, len) = header.split_at(header.len() - 8);
+        assert_eq!(len, [0; 8], "the encoding ends with the list length");
+        for declared in [1, 1 << 48, u64::MAX] {
+            let bytes = [fields, &declared.to_le_bytes()].concat();
+            let err = ChunkedPackManifestV1::from_bytes(&bytes).unwrap_err();
+            assert!(matches!(err, ManifestError::Decode(_)), "{err}");
+        }
     }
 
     #[test]

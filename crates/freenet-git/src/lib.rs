@@ -8,6 +8,7 @@ pub mod chunked;
 pub mod ids;
 pub mod local_pack;
 pub mod pack_cache;
+pub mod repo_state;
 pub mod state_init;
 pub mod url;
 pub mod wsclient;

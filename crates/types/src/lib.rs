@@ -92,18 +92,18 @@ pub type ObjectBundleId = [u8; 32];
 /// signature-domain purposes.
 pub type RepoKey = [u8; 32];
 
-/// A git ref name, e.g. `refs/heads/main`. Stored as a `String` but
-/// constrained at validation time:
+/// A git ref name, e.g. `refs/heads/main`. Stored as a `String`.
 ///
-/// - NFC-normalized,
-/// - no control characters (U+0000–U+001F, U+007F),
-/// - no bidirectional override marks (U+202A–U+202E, U+2066–U+2069),
-/// - byte length <= [`limits::MAX_REF_NAME_BYTES`].
+/// [`validate_state`] checks only that its byte length is at most
+/// [`limits::MAX_REF_NAME_BYTES`]. In particular, it accepts:
 ///
-/// (In Phase 1.0 we accept ASCII-only ref names for simplicity. The
-/// stricter Unicode rules from the issue land alongside the multi-writer
-/// ACL in Phase 1.1, since they're more relevant when ref names appear in
-/// listings of writers and contributors.)
+/// - control characters and spaces, which git does not allow,
+/// - bidirectional override marks (U+202A–U+202E, U+2066–U+2069),
+/// - names that are not NFC-normalized.
+///
+/// So a reader must check a name itself before it prints the name or
+/// passes it to git, as `git-remote-freenet` does for `list`. A stricter
+/// rule here would reject states that are already published.
 pub type RefName = String;
 
 /// Initial parameters, immutable, part of the contract key via

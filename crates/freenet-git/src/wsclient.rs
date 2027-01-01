@@ -522,8 +522,8 @@ const PROBE_MAX_ATTEMPTS: u32 = 4;
 ///
 /// A candidate "hit" is exactly a non-empty byte string: the fallback is
 /// agnostic to the state's content (the caller decodes via
-/// `RepoState::from_bytes`), and the forward PUT relies on the repo
-/// contract's own on-network `validate_state`/merge.
+/// `repo_state::decode_fetched`, which also validates it, before any
+/// forward PUT).
 ///
 /// Only an authoritative per-key answer (`NotFound` or an empty
 /// response) advances the walk. Anything non-authoritative (timeout,
@@ -805,7 +805,7 @@ fn dispatch_get_response(response: HostResponse, id: ContractInstanceId) -> GetD
 }
 
 /// GET the current state of a contract by its instance id. Returns the
-/// raw state bytes — caller decodes (e.g. via `RepoState::from_bytes`).
+/// raw state bytes — caller decodes (for a repo: `repo_state::decode_fetched`).
 ///
 /// Returns `Err` with a "contract not found …" message when the host
 /// authoritatively answers `ContractResponse::NotFound` for `id`. This
