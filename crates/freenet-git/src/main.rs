@@ -504,7 +504,7 @@ fn create_repo(
         .build()
         .context("build tokio runtime")?
         .block_on(async {
-            let mut api = wsclient::connect(&ws_url).await?;
+            let mut api = wsclient::connect_within(&ws_url, publish_timeout).await?;
             wsclient::put_contract(
                 &mut api,
                 &repo_wasm,

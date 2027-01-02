@@ -18,7 +18,7 @@ use freenet_git_types::signing::sign_bundle_record;
 use freenet_git_types::{ObjectBundle, RepoParams};
 use tokio::net::TcpListener;
 
-/// Far longer than any of these commands needs with a 1 s timeout.
+/// Far longer than any of these commands needs with a 2 s timeout.
 const HANG: Duration = Duration::from_secs(60);
 
 /// Run a command off the async runtime, which has to keep serving the
@@ -37,15 +37,20 @@ async fn connect_gives_up_by_default_and_names_the_node() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
 
-    let err = tokio::time::timeout(HANG, wsclient::connect(&url))
-        .await
-        .expect("connect must not hang")
-        .err()
-        .expect("nobody answered");
-
-    let err = format!("{err:#}");
-    assert!(err.contains(&url), "{err}");
-    assert!(err.contains("no answer within"), "{err}");
+    // A longer per-operation timeout must not lengthen the wait.
+    let long = Duration::from_secs(180);
+    for connected in [
+        tokio::time::timeout(HANG, wsclient::connect(&url)).await,
+        tokio::time::timeout(HANG, wsclient::connect_within(&url, long)).await,
+    ] {
+        let err = connected
+            .expect("connect must not hang")
+            .err()
+            .expect("nobody answered");
+        let err = format!("{err:#}");
+        assert!(err.contains(&url), "{err}");
+        assert!(err.contains("no answer within 30s"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -57,7 +62,7 @@ async fn list_fails_when_the_handshake_is_never_answered() {
     let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_git-remote-freenet"));
     cmd.args(["origin", "freenet:abc123456789"])
         .env("FREENET_GIT_WS_URL", &url)
-        .env("FREENET_GIT_WS_TIMEOUT_SECS", "1")
+        .env("FREENET_GIT_WS_TIMEOUT_SECS", "2")
         .env("GIT_DIR", dir.path())
         .write_stdin("list\n");
     let out = run(cmd).await;
@@ -65,7 +70,7 @@ async fn list_fails_when_the_handshake_is_never_answered() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{out:?}");
     assert!(stderr.contains(&url), "{out:?}");
-    assert!(stderr.contains("no answer within 1s"), "{out:?}");
+    assert!(stderr.contains("no answer within 2s"), "{out:?}");
 }
 
 #[tokio::test]
@@ -104,7 +109,7 @@ async fn rescue_reports_every_bundle_when_the_node_freezes() {
 
     let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_freenet-git"));
     cmd.args(["rescue", &format!("freenet:{}", params.prefix)])
-        .args(["--ws-url", gateway.url(), "--timeout-secs", "1"])
+        .args(["--ws-url", gateway.url(), "--timeout-secs", "2"])
         .args(["--parallel-bundles", "1"]);
     let out = run(cmd).await;
 
@@ -119,7 +124,7 @@ async fn rescue_reports_every_bundle_when_the_node_freezes() {
         assert!(
             stderr
                 .lines()
-                .any(|l| l.contains(kind) && l.contains("no answer within 1s")),
+                .any(|l| l.contains(kind) && l.contains("no answer within 2s")),
             "{out:?}"
         );
     }
@@ -138,6 +143,7 @@ async fn requests_give_up_when_the_node_stops_reading() {
     });
     let mut api = wsclient::connect(&url).await.unwrap();
 
+    const STUCK: &str = "the node stopped reading requests";
     let larger_than_socket_buffers = vec![0u8; 32 << 20];
     for attempt in 1..=3 {
         let put = wsclient::put_contract(
@@ -151,6 +157,29 @@ async fn requests_give_up_when_the_node_stops_reading() {
             .await
             .unwrap_or_else(|_| panic!("PUT {attempt} hung"))
             .expect_err("the node never confirmed");
-        assert!(err.to_string().contains("timed out"), "{err:#}");
+        let want = if attempt < 3 { "timed out" } else { STUCK };
+        assert!(err.to_string().contains(want), "PUT {attempt}: {err:#}");
     }
+
+    let id = pack_contract_id(b"wasm", b"any");
+    let timeout = Duration::from_secs(1);
+    let update = wsclient::update_state(&mut api, id, b"wasm", vec![1], timeout);
+    let err = tokio::time::timeout(HANG, update)
+        .await
+        .expect("UPDATE hung")
+        .expect_err("the node never confirmed");
+    assert!(err.to_string().contains(STUCK), "{err:#}");
+
+    // A retry on this connection could only get stuck again.
+    let mut attempts = 0;
+    let get = wsclient::retry_transient_get(3, "pack", async || {
+        attempts += 1;
+        wsclient::get_state(&mut api, id, false, timeout).await
+    });
+    let err = tokio::time::timeout(HANG, get)
+        .await
+        .expect("GET hung")
+        .expect_err("the node never answered");
+    assert!(err.to_string().contains(STUCK), "{err:#}");
+    assert_eq!(attempts, 1);
 }

@@ -56,6 +56,9 @@ pub async fn connect_within(url: &str, timeout_per_op: Duration) -> Result<WebAp
 
 /// Hand a request to the connection. This waits for the node once earlier
 /// requests fill the connection's buffers, so it needs the deadline too.
+///
+/// The error avoids the words "timed out", which would mark it as worth
+/// retrying ([`is_transient_host_error`]): this connection is stuck.
 async fn send(
     web_api: &mut WebApi,
     what: &str,
@@ -64,7 +67,7 @@ async fn send(
 ) -> Result<()> {
     tokio::time::timeout_at(deadline, web_api.send(ClientRequest::ContractOp(req)))
         .await
-        .map_err(|_| anyhow!("timed out sending {what}: the node stopped reading requests"))?
+        .map_err(|_| anyhow!("send {what}: the node stopped reading requests"))?
         .map_err(|e| anyhow!("send {what}: {e}"))
 }
 

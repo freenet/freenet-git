@@ -399,6 +399,11 @@ Chunks that did arrive are cached, so a second attempt only fetches the
 rest. The same retries apply when a push of a large pack reads its chunks
 back from the node to check them.
 
+### `no answer within 30s; the node may be frozen or overloaded`
+
+The node's port is open but the node does not respond, usually because it
+is frozen or overloaded. Restart it and run the command again.
+
 ### `exhausted all peers` during clone or fetch
 
 The contract is published but its pack bytes have fallen out of the
