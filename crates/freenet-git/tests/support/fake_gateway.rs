@@ -50,6 +50,9 @@ pub enum Reply {
     /// Answer nothing at all, so the client's per-probe timeout fires.
     /// Used to exercise the transient/retry classification.
     Silence,
+    /// Freeze the whole node: from now on it still accepts TCP
+    /// connections, but answers no request and no WebSocket handshake.
+    Freeze,
 }
 
 /// One request the gateway observed, in arrival order.
@@ -72,6 +75,8 @@ struct Inner {
     /// a `PutResponse` — used to exercise "the migration re-PUT was
     /// rejected, but the user must still get their state".
     put_error: Option<String>,
+    /// Set by [`Reply::Freeze`].
+    frozen: bool,
 }
 
 /// A running fake gateway. Drop it and the listener task goes away.
@@ -96,6 +101,7 @@ impl FakeGateway {
             replies,
             observed: Vec::new(),
             put_error: None,
+            frozen: false,
         }));
 
         let task_inner = Arc::clone(&inner);
@@ -169,6 +175,9 @@ impl FakeGateway {
 }
 
 async fn serve_connection(stream: tokio::net::TcpStream, inner: Arc<Mutex<Inner>>) {
+    if inner.lock().expect("gateway mutex").frozen {
+        std::future::pending::<()>().await;
+    }
     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
@@ -211,6 +220,10 @@ async fn serve_connection(stream: tokio::net::TcpStream, inner: Arc<Mutex<Inner>
                     // Deliberately answer nothing: the client should
                     // hit its own per-probe timeout.
                     Reply::Silence => None,
+                    Reply::Freeze => {
+                        inner.lock().expect("gateway mutex").frozen = true;
+                        None
+                    }
                 }
             }
             ClientRequest::ContractOp(ContractRequest::Put {
@@ -261,6 +274,9 @@ async fn serve_connection(stream: tokio::net::TcpStream, inner: Arc<Mutex<Inner>
             _ => None,
         };
 
+        if inner.lock().expect("gateway mutex").frozen {
+            std::future::pending::<()>().await;
+        }
         if let Some(payload) = response {
             let payload: Result<HostResponse, ClientError> = payload;
             let Ok(encoded) = bincode::serialize(&payload) else {

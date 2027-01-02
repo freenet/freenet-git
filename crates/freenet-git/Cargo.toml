@@ -72,3 +72,4 @@ freenet-migrate-build = { workspace = true }
 tempfile = "3.10"
 assert_cmd = "2"
 predicates = "3"
+tokio = { workspace = true, features = ["test-util"] }

@@ -26,15 +26,46 @@ use tokio_tungstenite::connect_async;
 /// what `riverctl` and `fdev` use.
 pub const DEFAULT_WS_URL: &str = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native";
 
-/// Open a `WebApi` connection to a local Freenet node.
+/// Longest wait for a node to answer a new connection. Unlike a PUT or
+/// GET, this never involves the network behind the node, so the
+/// per-operation timeout (180 s by default) would be needlessly long.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Open a `WebApi` connection to a local Freenet node, or fail after
+/// [`CONNECT_TIMEOUT`].
 ///
 /// `url` should look like `ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native`.
 /// If you want the default, pass [`DEFAULT_WS_URL`].
 pub async fn connect(url: &str) -> Result<WebApi> {
-    let (ws_stream, _) = connect_async(url)
+    connect_within(url, CONNECT_TIMEOUT).await
+}
+
+/// [`connect`] for callers with a per-operation timeout, which applies
+/// here too if it is shorter than [`CONNECT_TIMEOUT`].
+pub async fn connect_within(url: &str, timeout_per_op: Duration) -> Result<WebApi> {
+    let timeout = timeout_per_op.min(CONNECT_TIMEOUT);
+    // A frozen node still accepts TCP connections (the kernel does that
+    // for it), so without a timeout the handshake would wait forever.
+    let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(url))
         .await
+        .map_err(|_| anyhow!("no answer within {timeout:?}; the node may be frozen or overloaded"))
+        .and_then(|connected| connected.map_err(Into::into))
         .with_context(|| format!("connect to Freenet node WS at {url}"))?;
     Ok(WebApi::start(ws_stream))
+}
+
+/// Hand a request to the connection. This waits for the node once earlier
+/// requests fill the connection's buffers, so it needs the deadline too.
+async fn send(
+    web_api: &mut WebApi,
+    what: &str,
+    req: ContractRequest<'static>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    tokio::time::timeout_at(deadline, web_api.send(ClientRequest::ContractOp(req)))
+        .await
+        .map_err(|_| anyhow!("timed out sending {what}: the node stopped reading requests"))?
+        .map_err(|e| anyhow!("send {what}: {e}"))
 }
 
 /// PUT a contract: upload the WASM, parameters, and signed initial state to
@@ -74,17 +105,14 @@ pub async fn put_contract(
         subscribe: true,
         blocking_subscribe: false,
     };
-    web_api
-        .send(ClientRequest::ContractOp(req))
-        .await
-        .map_err(|e| anyhow!("send PUT: {e}"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    send(web_api, "PUT", req, deadline).await?;
 
     // The host can respond with `PutResponse` or `UpdateNotification`
     // (when subscribe=true the same key starts streaming back to us as
     // soon as the PUT is accepted). Accept either as success; ignore
     // notifications for unrelated keys (none should arrive on a fresh
     // connection, but be defensive).
-    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -836,12 +864,8 @@ pub async fn get_state(
         subscribe,
         blocking_subscribe: false,
     };
-    web_api
-        .send(ClientRequest::ContractOp(req))
-        .await
-        .map_err(|e| anyhow!("send GET: {e}"))?;
-
     let deadline = tokio::time::Instant::now() + timeout;
+    send(web_api, "GET", req, deadline).await?;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -955,12 +979,8 @@ pub async fn update_state(
         key,
         data: UpdateData::Delta(StateDelta::from(delta_bytes)),
     };
-    web_api
-        .send(ClientRequest::ContractOp(req))
-        .await
-        .map_err(|e| anyhow!("send UPDATE: {e}"))?;
-
     let deadline = tokio::time::Instant::now() + timeout;
+    send(web_api, "UPDATE", req, deadline).await?;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {

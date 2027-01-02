@@ -625,7 +625,7 @@ fn rescue(
         .context("build tokio runtime")?;
 
     runtime.block_on(async {
-        let mut api = wsclient::connect(&ws).await?;
+        let mut api = wsclient::connect_within(&ws, timeout).await?;
 
         // Pull the repo state. legacy_aware_get uses fallback so a
         // post-WASM-bump rescue still finds the predecessor's state.
@@ -1040,7 +1040,7 @@ async fn rescue_one_bundle(
 ) -> BundleOutcome {
     match bundle {
         freenet_git_types::ObjectBundle::SinglePack { pack_hash, .. } => {
-            let mut api = match wsclient::connect(ws).await {
+            let mut api = match wsclient::connect_within(ws, timeout).await {
                 Ok(api) => api,
                 Err(e) => {
                     return BundleOutcome::Err {
