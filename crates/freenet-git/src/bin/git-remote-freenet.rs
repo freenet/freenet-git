@@ -406,7 +406,7 @@ fn handle_list<W: Write>(env: &HelperEnv, out: &mut W) -> Result<()> {
     let runtime = build_runtime()?;
     let repo_wasm = load_repo_wasm(env)?;
     let state = runtime.block_on(async {
-        let mut api = wsclient::connect(&env.ws_url).await?;
+        let mut api = wsclient::connect_within(&env.ws_url, ws_timeout()).await?;
         fetch_repo_state(env, &mut api, &repo_wasm).await
     })?;
 
@@ -465,7 +465,7 @@ fn handle_fetch<W: Write>(env: &HelperEnv, wants: &[(String, String)], out: &mut
 
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let mut api = wsclient::connect(&env.ws_url).await?;
+        let mut api = wsclient::connect_within(&env.ws_url, ws_timeout()).await?;
 
         eprintln!("==> reading repo state from Freenet");
         let state = fetch_repo_state(env, &mut api, &repo_wasm).await?;
@@ -1122,7 +1122,7 @@ fn handle_push<W: Write>(env: &HelperEnv, pushes: &[String], out: &mut W) -> Res
     let chunk_size = chunk_size_from_env();
     let runtime = build_runtime()?;
     let result = runtime.block_on(async {
-        let mut api = wsclient::connect(&env.ws_url).await?;
+        let mut api = wsclient::connect_within(&env.ws_url, ws_timeout()).await?;
 
         // Use the legacy-aware fetch so push-from-old-version flows
         // discover the migrated state and don't try to push a fresh

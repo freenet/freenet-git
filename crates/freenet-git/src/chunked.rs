@@ -182,7 +182,7 @@ where
     // than requested (graceful degradation). Use the actual pool size
     // as the parallelism for `buffer_unordered` so we never schedule
     // more concurrent ops than connections.
-    let conns = open_pool(ws_url, parallelism.min((n as usize).max(1))).await?;
+    let conns = open_pool(ws_url, parallelism.min((n as usize).max(1)), timeout_per_op).await?;
     let actual_parallelism = conns.len();
 
     // INVARIANT: chunks are dispatched to connections by `i % conns.len()`,
@@ -383,6 +383,7 @@ where
     let conns = open_pool(
         ws_url,
         parallelism.min(expected_chunk_count.max(1) as usize),
+        timeout_per_op,
     )
     .await?;
     let actual_parallelism = conns.len();
@@ -535,7 +536,7 @@ pub async fn rescue_chunked_pack(
     // The manifest GET gets its own connection: the chunk count it
     // returns decides the pool size.
     let manifest_bytes = {
-        let mut conn = wsclient::connect(ws_url).await?;
+        let mut conn = wsclient::connect_within(ws_url, timeout_per_op).await?;
         wsclient::get_pack(&mut conn, pack_wasm, manifest_hash, timeout_per_op)
             .await
             .with_context(|| format!("GET manifest {}", hex_lower(&manifest_hash)))?
@@ -543,7 +544,7 @@ pub async fn rescue_chunked_pack(
     let manifest = ChunkedPackManifestV1::from_bytes(&manifest_bytes).context("decode manifest")?;
 
     let n = manifest.chunk_count;
-    let conns = open_pool(ws_url, parallelism.min((n as usize).max(1))).await?;
+    let conns = open_pool(ws_url, parallelism.min((n as usize).max(1)), timeout_per_op).await?;
     let actual_parallelism = conns.len();
     let pack_wasm = Arc::new(pack_wasm.to_vec());
 
@@ -569,10 +570,9 @@ pub async fn rescue_chunked_pack(
                 // no key, so the next chunk would take it as its own.
                 let mut lost_node = None;
                 if result.is_err() {
-                    match tokio::time::timeout(timeout_per_op, wsclient::connect(ws_url)).await {
-                        Ok(Ok(fresh)) => *conn = fresh,
-                        Ok(Err(e)) => lost_node = Some(format!("{e:#}")),
-                        Err(_) => lost_node = Some(format!("no answer after {timeout_per_op:?}")),
+                    match wsclient::connect_within(ws_url, timeout_per_op).await {
+                        Ok(fresh) => *conn = fresh,
+                        Err(e) => lost_node = Some(format!("{e:#}")),
                     }
                 }
                 (i, chunk_hash, result, lost_node)
@@ -641,10 +641,14 @@ pub async fn rescue_chunked_pack(
 ///
 /// All connections are wrapped in `Arc<Mutex<...>>` so chunk futures
 /// can take exclusive access for the duration of one PUT or GET.
-async fn open_pool(ws_url: &str, n: usize) -> Result<Vec<Arc<Mutex<WebApi>>>> {
+async fn open_pool(
+    ws_url: &str,
+    n: usize,
+    timeout_per_op: Duration,
+) -> Result<Vec<Arc<Mutex<WebApi>>>> {
     let mut pool = Vec::with_capacity(n);
     for _ in 0..n {
-        match wsclient::connect(ws_url).await {
+        match wsclient::connect_within(ws_url, timeout_per_op).await {
             Ok(conn) => pool.push(Arc::new(Mutex::new(conn))),
             Err(e) if !pool.is_empty() => {
                 tracing::warn!(
